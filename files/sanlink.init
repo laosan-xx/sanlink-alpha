@@ -1,0 +1,260 @@
+#!/bin/sh /etc/rc.common
+# sanlink — Sanlink 设备客户端的 OpenWrt init 脚本。
+#
+# 约定（与客户端源码一致，别改）：
+#   - 配置本体是 UCI：/etc/config/sanlink，段名 common（与客户端 get_link /
+#     modify_link 读写的 sanlink.common.* 完全对应）。
+#   - 每次启动把 UCI 渲染成 /var/etc/sanlink.toml，客户端用 -c 指向这份产物。
+#     客户端登录后回写身份走的是 `uci set sanlink.@sanlink[0].client_id`，
+#     所以直接改这份 TOML 是没用的：下次启动会被这里覆盖。
+#   - 设备状态（device.key、面板下发的 proxies.json）落在 /etc/sanlink；
+#     客户端只在 -c 指向 /var/etc/ 时才认这个目录，所以 PROG 的 -c 不能换别处。
+
+START=95
+STOP=10
+USE_PROCD=1
+
+NAME=sanlink
+PROG=/usr/bin/sanlink
+RUNTIME_TOML=/var/etc/${NAME}.toml
+STATE_DIR=/etc/sanlink
+
+_info() { logger -p daemon.info -t "$NAME" "$*"; }
+_err() { echo "$*" >&2; logger -p daemon.err -t "$NAME" "$*"; }
+
+# ---------------------------------------------------------------------------
+# TOML 渲染辅助
+# ---------------------------------------------------------------------------
+
+# 字符串值：转义反斜杠与双引号。昵称/证书路径里出现一个引号就会让整份 TOML 解析失败，
+# 而 strict_config 默认开启，解析失败 = 设备起不来。
+toml_str() {
+	local key="$1" val="$2" esc
+	esc=$(printf '%s' "$val" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g')
+	printf '%s = "%s"\n' "$key" "$esc" >> "$RUNTIME_TOML"
+}
+
+# 非空才写：空串等于"没配"，交给客户端的默认值（schema 里这些字段都是 omitempty）
+toml_str_if() {
+	[ -n "$2" ] || return 0
+	toml_str "$1" "$2"
+}
+
+# 数字：非法值直接跳过。写进去一个空值或 abc 会让客户端整份配置解析失败。
+toml_num() {
+	case "$2" in
+	'' | *[!0-9-]* | ?*-*) return 0 ;;
+	*) printf '%s = %s\n' "$1" "$2" >> "$RUNTIME_TOML" ;;
+	esac
+}
+
+# 布尔：UCI 侧可能是 1/0、true/false（客户端的 modify_link 就写 true/false）、on/off、
+# enabled/disabled，统一折成 TOML 的 true/false。
+toml_bool() {
+	case "$2" in
+	1 | true | on | yes | enabled) printf '%s = true\n' "$1" >> "$RUNTIME_TOML" ;;
+	*) printf '%s = false\n' "$1" >> "$RUNTIME_TOML" ;;
+	esac
+}
+
+# ---------------------------------------------------------------------------
+# 公共段：一条 option 对应一个 TOML 键，键名与 conf/sanlink_full_example.toml 保持一致
+# ---------------------------------------------------------------------------
+
+render_common() {
+	local cfg="$1"
+	local server_addr server_port client_id display_name enroll_code
+	local protocol tls_enable login_fail_exit terminal_enabled
+	local nat_hole_stun_server dns_server udp_packet_size
+	local pool_count tcp_mux heartbeat_interval heartbeat_timeout
+	local dial_server_timeout dial_server_keepalive proxy_url
+	local log_to log_level log_max_days store_path
+
+	config_get server_addr "$cfg" server_addr
+
+	# 没有服务地址就不要拉起进程：login_fail_exit 默认 false，客户端会一直重连，
+	# 路由器上表现为一条永远失败的重试循环，日志里还看不出为什么。
+	if [ -z "$server_addr" ]; then
+		_err "$NAME: /etc/config/$NAME 里 server_addr 为空，未启动；请填本地部署的 sanlinks 地址"
+		return 1
+	fi
+
+	config_get server_port "$cfg" server_port 7000
+	config_get client_id "$cfg" client_id
+	config_get display_name "$cfg" display_name
+	config_get enroll_code "$cfg" enroll_code
+	config_get protocol "$cfg" protocol tcp
+	config_get nat_hole_stun_server "$cfg" nat_hole_stun_server
+	config_get dns_server "$cfg" dns_server
+	config_get udp_packet_size "$cfg" udp_packet_size 1500
+	# 不设默认：客户端把缺省 poolCount 补成 1，这里写 0 会被它改回 1，反而误导。
+	config_get pool_count "$cfg" pool_count
+	config_get heartbeat_interval "$cfg" heartbeat_interval
+	config_get heartbeat_timeout "$cfg" heartbeat_timeout
+	config_get dial_server_timeout "$cfg" dial_server_timeout
+	config_get dial_server_keepalive "$cfg" dial_server_keepalive
+	config_get proxy_url "$cfg" proxy_url
+	config_get log_to "$cfg" log_to console
+	config_get log_level "$cfg" log_level info
+	config_get log_max_days "$cfg" log_max_days 3
+	config_get store_path "$cfg" store_path
+	config_get_bool tls_enable "$cfg" tls_enable 0
+	config_get_bool login_fail_exit "$cfg" login_fail_exit 0
+	config_get_bool terminal_enabled "$cfg" terminal_enabled 1
+
+	printf '# 由 /etc/init.d/%s 从 /etc/config/%s 渲染，重启即重新生成；请改 UCI\n' \
+		"$NAME" "$NAME" >> "$RUNTIME_TOML"
+
+	# 身份：留空则服务端首次登录时分配，客户端会 uci set client_id 写回来。
+	toml_str_if clientID "$client_id"
+	toml_str_if displayName "$display_name"
+	# 接入码：归属确认后客户端会自己从 UCI 删掉这项，这里不留空串。
+	toml_str_if enrollCode "$enroll_code"
+
+	toml_str serverAddr "$server_addr"
+	toml_num serverPort "$server_port"
+	toml_str_if natHoleStunServer "$nat_hole_stun_server"
+	toml_str_if dnsServer "$dns_server"
+	toml_num udpPacketSize "$udp_packet_size"
+
+	toml_bool loginFailExit "$login_fail_exit"
+	toml_bool terminalEnabled "$terminal_enabled"
+
+	toml_str transport.protocol "$protocol"
+	toml_bool transport.tls.enable "$tls_enable"
+	toml_num transport.poolCount "$pool_count"
+
+	# tcp_mux / heartbeat 这些项留空时不要写：客户端的默认值比这里瞎猜一个更可靠。
+	config_get tcp_mux "$cfg" tcp_mux
+	[ -n "$tcp_mux" ] && toml_bool transport.tcpMux "$tcp_mux"
+	toml_num transport.heartbeatInterval "$heartbeat_interval"
+	toml_num transport.heartbeatTimeout "$heartbeat_timeout"
+	toml_num transport.dialServerTimeout "$dial_server_timeout"
+	toml_num transport.dialServerKeepalive "$dial_server_keepalive"
+	toml_str_if transport.proxyURL "$proxy_url"
+
+	toml_str log.to "$log_to"
+	toml_str log.level "$log_level"
+	toml_num log.maxDays "$log_max_days"
+
+	# 面板下发规则的落点。留空时客户端按 device.key 的目录推导，
+	# 即 /etc/sanlink/proxies.json，不需要写。
+	toml_str_if store.path "$store_path"
+
+	return 0
+}
+
+# ---------------------------------------------------------------------------
+# visitor 段：visitor 是唯一还留在配置文件里的代理形态（普通代理只能由面板下发）
+# 段名就是 visitor 名，这样面板/日志里的名字与 UCI 段名一致。
+# ---------------------------------------------------------------------------
+
+render_visitor() {
+	local cfg="$1"
+	local enabled type name server_name secret_key bind_addr bind_port
+	local use_encryption use_compression keep_tunnel_open
+	local max_retries_an_hour min_retry_interval
+
+	config_get_bool enabled "$cfg" enabled 0
+	[ "$enabled" -eq 1 ] || return 0
+
+	config_get type "$cfg" type
+	if [ -z "$type" ]; then
+		_err "$NAME: visitor '$cfg' 缺少 type，已跳过"
+		return 0
+	fi
+
+	config_get name "$cfg" name "$cfg"
+	# functions.sh 的 config_get 遇到含 [^A-Za-z0-9_] 的段名会静默什么都不做，
+	# 所以先拿段名兜底，再让 option name 覆盖（面板/日志里的名字以它为准）。
+	name="${name:-$cfg}"
+	config_get server_name "$cfg" server_name
+	config_get secret_key "$cfg" secret_key
+	config_get bind_addr "$cfg" bind_addr 127.0.0.1
+	config_get bind_port "$cfg" bind_port
+	config_get keep_tunnel_open "$cfg" keep_tunnel_open
+	config_get max_retries_an_hour "$cfg" max_retries_an_hour
+	config_get min_retry_interval "$cfg" min_retry_interval
+	config_get_bool use_encryption "$cfg" use_encryption 0
+	config_get_bool use_compression "$cfg" use_compression 0
+
+	printf '\n[[visitors]]\n' >> "$RUNTIME_TOML"
+	toml_str name "$name"
+	toml_str type "$type"
+	toml_str_if serverName "$server_name"
+	toml_str_if secretKey "$secret_key"
+	toml_str bindAddr "$bind_addr"
+	toml_num bindPort "$bind_port"
+	# 加密/压缩在 schema 里挂在 visitor 的 transport 下（不是 visitor 的顶层字段，
+	# 写错位置会被 strict_config 判成 unknown field，整份配置加载失败）。
+	toml_bool transport.useEncryption "$use_encryption"
+	toml_bool transport.useCompression "$use_compression"
+
+	# xtcp（P2P）专属：其它类型的 visitor 上写了也不会生效，所以只有配了才输出。
+	[ -n "$keep_tunnel_open" ] && toml_bool keepTunnelOpen "$keep_tunnel_open"
+	toml_num maxRetriesAnHour "$max_retries_an_hour"
+	toml_num minRetryInterval "$min_retry_interval"
+
+	return 0
+}
+
+# ---------------------------------------------------------------------------
+# 服务
+# ---------------------------------------------------------------------------
+
+COMMON_CFG=
+
+_find_common() {
+	[ -z "$COMMON_CFG" ] && COMMON_CFG="$1"
+	return 0
+}
+
+start_service() {
+	config_load "$NAME"
+
+	# 段名按部署脚本的习惯叫 common（客户端的 sanlink.common.* 也这么写），
+	# 但取了第一个同类段兜底：换一套脚本改了段名，服务不该静默不启动。
+	COMMON_CFG=
+	config_foreach _find_common sanlink
+	if [ -z "$COMMON_CFG" ]; then
+		_err "$NAME: /etc/config/$NAME 里没有 config $NAME 段，无法启动"
+		return 1
+	fi
+
+	local enabled
+	config_get_bool enabled "$COMMON_CFG" enabled 1
+	if [ "$enabled" -ne 1 ]; then
+		_info "$NAME: 已在 /etc/config/$NAME 中禁用（enabled=0），跳过启动"
+		return 0
+	fi
+
+	mkdir -p "$(dirname "$RUNTIME_TOML")" "$STATE_DIR" 2>/dev/null
+	chmod 700 "$STATE_DIR" 2>/dev/null
+
+	: > "$RUNTIME_TOML"
+	if ! render_common "$COMMON_CFG"; then
+		# 渲染失败时不要留半份配置：客户端下次被别的方式拉起会读到它。
+		rm -f "$RUNTIME_TOML"
+		return 1
+	fi
+	config_foreach render_visitor visitor
+
+	procd_open_instance
+	procd_set_param command "$PROG" -c "$RUNTIME_TOML"
+	# 渲染产物变了就重启（procd 也会盯着 UCI 侧的重启，见 service_triggers）
+	procd_set_param file "$RUNTIME_TOML"
+	# 8 小时窗口内无限重试（第 3 个参数 0 = 不限次数）：设备要能自己扛住
+	# 服务端重启 / 网络抖动，退到"永久放弃"就只能等人上门。
+	procd_set_param respawn 28800 5 0
+	procd_set_param stdout 1
+	procd_set_param stderr 1
+	# 每台设备可能挂着多条规则与终端会话，默认 1024 个 fd 在长期运行下偏紧。
+	procd_set_param limits nofile="4096 4096"
+	procd_close_instance
+}
+
+service_triggers() {
+	# `uci commit sanlink` 后重渲染并重启：面板下发的 modify_link、以及客户端自己
+	# 写回 client_id / 删除 enroll_code 都走 uci commit，靠这个触发器让改动落地。
+	procd_add_reload_trigger "$NAME"
+}

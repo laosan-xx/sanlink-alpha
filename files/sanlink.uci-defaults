@@ -1,0 +1,20 @@
+#!/bin/sh
+# sanlink 首次安装后的一次性初始化（opkg 安装时执行，成功后本脚本会被删除）。
+
+[ -f /etc/config/sanlink ] || exit 0
+
+# 设备状态目录：device.key（身份私钥）与面板下发的 proxies.json 都落在这里，
+# 目录必须存在、且只有 root 能读 —— 里面是一把私钥。
+# /etc 在 sysupgrade 时默认保留，所以这两个文件能跨刷机存活（这是设计前提：
+# 私钥丢了就等于换了一台设备，面板上会多出一条幽灵记录）。
+mkdir -p /etc/sanlink
+chmod 700 /etc/sanlink
+
+# 老的 install.sh 部署里段名可能不是 common（客户端用 @sanlink[0] 兜底，但面板命令
+# 读写的是 sanlink.common.*）。段名不对时在日志里说清楚，而不是等面板下发时才发现。
+if ! uci -q get sanlink.common >/dev/null 2>&1; then
+	logger -p daemon.warn -t sanlink \
+		"/etc/config/sanlink 里没有名为 common 的段：面板下发配置（get_link/modify_link）将无法写入，请把段名改为 common"
+fi
+
+exit 0
