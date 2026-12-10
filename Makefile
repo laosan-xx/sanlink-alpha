@@ -2,6 +2,13 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=sanlink
 
+# 可选的构建期注入项：
+#   SANLINK_ENROLL_CODE=<12 位 hex>   出厂配置里预置接入码，设备首次上线即归入该账号
+# 用法：make package/sanlink-alpha/compile SANLINK_ENROLL_CODE=a1b2c3d4e5f6
+#       （也可以用环境变量传；CI 里从 secret 注入，仓库里始终只有占位符）
+# 换码后必须整包重装，否则复用的还是上一次的 ipk：
+#   make package/sanlink-alpha/clean && make package/sanlink-alpha/compile
+
 # 兜底版本：仅当所有 API 都访问不到、且本地也没有缓存时启用，保证 PKG_VERSION 永不为空
 SANLINK_FALLBACK_VERSION:=26.11.19
 
@@ -151,6 +158,15 @@ define Package/sanlink/install
 
 	$(INSTALL_DIR) $(1)/etc/config
 	$(INSTALL_CONF) ./files/sanlink.config $(1)/etc/config/sanlink
+
+	# 构建期注入接入码（可选）：make ... SANLINK_ENROLL_CODE=a1b2c3d4e5f6
+	#   不注入 -> 删掉标记块，出厂配置里没有这一项（等价面板上"不带 --code 安装"）
+	#   注入   -> 换成真实码并清掉标记，设备烧好首次上线即归入该账号
+	# 逻辑放在 hack/inject-enroll.sh：recipe 里拼多行 shell 太容易被引号咬，
+	# 而且这份脚本可以脱离 make 单独跑（换码调试时直接 `sh hack/inject-enroll.sh 码 文件`）。
+	# 前面加 @ 是为了不把码回显进构建日志。
+	# 脚本缺失/码非法都必须中断构建：静默跳过会产出带 @SANLINK_ENROLL_CODE@ 占位符的坏配置。
+	@sh ./hack/inject-enroll.sh '$(SANLINK_ENROLL_CODE)' $(1)/etc/config/sanlink || { echo "ERROR: 接入码注入失败（hack/inject-enroll.sh 缺失，或接入码含非字母数字）" >&2; exit 1; }
 
 	$(INSTALL_DIR) $(1)/etc/init.d
 	$(INSTALL_BIN) ./files/sanlink.init $(1)/etc/init.d/sanlink

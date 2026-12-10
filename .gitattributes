@@ -1,0 +1,6 @@
+# OpenWrt 构建在 Linux 上执行下面这些文件，必须是 LF。
+# Windows 上编辑后若被转成 CRLF，CI 里 init 脚本会报 $'\r': not found，
+# 或者 sh 直接报 syntax error —— 表现是"包编译成功但设备起不来"。
+Makefile text eol=lf
+files/* text eol=lf
+hack/*.sh text eol=lf

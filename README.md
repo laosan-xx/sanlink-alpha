@@ -16,6 +16,7 @@
 | `files/sanlink.config` | 默认 UCI 配置（`/etc/config/sanlink`，段名 `common`）：只留 `enabled` 与必填的 `server_addr`，其余走客户端默认值 |
 | `files/sanlink.init` | procd init：把 UCI 渲染成 `/var/etc/sanlink.toml`，用 `-c` 拉起客户端 |
 | `files/sanlink.uci-defaults` | 首次安装：建状态目录 `/etc/sanlink`（0700）、段名检查 |
+| `hack/inject-enroll.sh` | 构建期把接入码注入出厂 UCI 配置（只在打包时跑，不进包） |
 
 ## 打包进固件
 
@@ -30,6 +31,30 @@ git clone https://github.com/laosan-xx/sanlink-alpha.git package/sanlink-alpha
 make menuconfig      # Network -> Web Servers/Proxies -> sanlink
 make package/sanlink-alpha/compile V=s
 ```
+
+### 在 CloseWRT-CI 里自动编译（固件仓库的做法）
+
+本仓库只放**包定义**，不编 Go 源码，所以没有独立 CI；实际是在 `CloseWRT-CI` 编固件时
+顺手把这个包编进去。那边一共三处，缺一处都会静默少包：
+
+| 位置 | 改动 | 作用 |
+| --- | --- | --- |
+| `Scripts/Packages.sh` | `UPDATE_PACKAGE "sanlink" "laosan-xx/sanlink-alpha" "main"` | 把本仓库 clone 到 `wrt/package/sanlink-alpha`（与 `frp` 同一套机制） |
+| `Config/GENERAL.txt` | `CONFIG_PACKAGE_sanlink=y` | 真正选中包；只 clone 不选，`defconfig` 会直接丢掉它 |
+| `.github/workflows/WRT-CORE.yml` | `env: SANLINK_ENROLL_CODE: ${{secrets.SANLINK_ENROLL_CODE}}` | 把 secret 变成 make 变量，打包时注入出厂接入码 |
+
+三点说明：
+
+- `UPDATE_PACKAGE` 是按 `package/<仓库名>` 放的，本仓库根目录就是 Makefile，所以 clone 完
+  立刻能被 buildroot 扫到；不需要写 `feeds.conf.default`。
+- 环境变量与 make 变量同名就够了（GNU make 会把环境变量导入成 make 变量），CI 里不用给
+  `make` 加参数。变量名必须和 Makefile 里读的 `SANLINK_ENROLL_CODE` 一字不差。
+- GitHub API 查询带了 `GITHUB_TOKEN`（workflow 的 `env` 里已有），限额从 60 次/小时升到
+  5000 次/小时——否则 Actions runner 的共享出口 IP 很容易被 403，版本号就退到兜底值。
+
+编出来的 ipk 留在构建机的 `wrt/bin/packages/<架构>/packages/` 下，**不**塞进固件 release
+（固件 release 只放固件本身）。需要单独给已有设备升级时从那里取，纯静态二进制、只绑架构
+不绑内核，同架构可以直接 `opkg install`。
 
 `PKG_VERSION` **不用手改**：解析 Makefile 时会去 GitHub 取 `laosan-xx/sanlink-alpha` 的最新
 release tag（去掉前导 `v`），结果缓存 1 小时；取不到时依次回落镜像、过期缓存、最后兜底版本。
@@ -47,6 +72,40 @@ download.pl 会把缺省值 `x` 当成哈希去校验然后直接报错）。
 
 包里只装**客户端** `sanlink`（OpenWrt 命令集）：`sanlinks`（服务端）只在 amd64/arm64 有构建，
 `sanlink-linux`（Linux 命令集）也不属于路由器。
+
+## 构建期预置接入码（可选）
+
+想让刷好固件的设备**首次上线就自动归入某个面板账号**，编译时把账号的接入码传进来：
+
+```sh
+# 带码：出厂 /etc/config/sanlink 里就有 option enroll_code 'xxxx'
+make package/sanlink-alpha/compile SANLINK_ENROLL_CODE=a1b2c3d4e5f6
+
+# 不带码（默认）：标记块被整段删掉，设备落面板的「待认领」队列
+make package/sanlink-alpha/compile
+```
+
+用环境变量传也一样（CI 里从 secret 注入更合适）：
+
+```sh
+SANLINK_ENROLL_CODE=a1b2c3d4e5f6 make package/sanlink-alpha/compile
+```
+
+仓库里的 `files/sanlink.config` 只放占位符 `@SANLINK_ENROLL_CODE@`，真实码由
+`hack/inject-enroll.sh` 在打包时替换 —— 所以码不会进 git。码里只允许字母数字，
+混进引号/空格会直接中断构建（坏配置在设备上的表现是"起不来"，不是"报错"）。
+
+四个必须知道的点：
+
+- **换码后必须重装包**：OpenWrt 有 stamp 缓存，只改这个变量不会重新打包，
+  `make package/sanlink-alpha/compile` 会原样复用旧 ipk。要
+  `make package/sanlink-alpha/{clean,compile}`。
+- **码会进固件**：`/etc/config/sanlink` 在 squashfs 里可读，固件分发出去 = 账号级秘密分发出去。
+  只适合自用/私发固件，公开固件请用不带码的默认构建。
+- **已装设备不受影响**：`conffiles` 保护已存在的 `/etc/config/sanlink`；而且归属确认后客户端
+  自己就把这行删了。换码只对"全新增设备 / 不保留配置刷机"生效。
+- **换码不会踢人**：已归属设备重连根本不看码；待认领设备带的新码有效才会被认领。
+
 
 ## 设备上的运行方式
 
