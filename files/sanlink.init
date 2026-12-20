@@ -26,7 +26,7 @@ _err() { echo "$*" >&2; logger -p daemon.err -t "$NAME" "$*"; }
 # TOML 渲染辅助
 # ---------------------------------------------------------------------------
 
-# 字符串值：转义反斜杠与双引号。昵称/证书路径里出现一个引号就会让整份 TOML 解析失败，
+# 字符串值：转义反斜杠与双引号。证书路径里出现一个引号就会让整份 TOML 解析失败，
 # 而 strict_config 默认开启，解析失败 = 设备起不来。
 toml_str() {
 	local key="$1" val="$2" esc
@@ -63,7 +63,7 @@ toml_bool() {
 
 render_common() {
 	local cfg="$1"
-	local server_addr server_port client_id display_name enroll_code
+	local server_addr server_port client_id enroll_code
 	local protocol tls_enable login_fail_exit terminal_enabled
 	local nat_hole_stun_server dns_server udp_packet_size
 	local pool_count tcp_mux heartbeat_interval heartbeat_timeout
@@ -81,7 +81,6 @@ render_common() {
 
 	config_get server_port "$cfg" server_port 7000
 	config_get client_id "$cfg" client_id
-	config_get display_name "$cfg" display_name
 	config_get enroll_code "$cfg" enroll_code
 	config_get protocol "$cfg" protocol tcp
 	config_get nat_hole_stun_server "$cfg" nat_hole_stun_server
@@ -107,7 +106,6 @@ render_common() {
 
 	# 身份：留空则服务端首次登录时分配，客户端会 uci set client_id 写回来。
 	toml_str_if clientID "$client_id"
-	toml_str_if displayName "$display_name"
 	# 接入码：归属确认后客户端会自己从 UCI 删掉这项，这里不留空串。
 	toml_str_if enrollCode "$enroll_code"
 

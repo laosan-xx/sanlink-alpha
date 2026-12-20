@@ -111,7 +111,7 @@ SANLINK_ENROLL_CODE=a1b2c3d4e5f6 make package/sanlink-alpha/compile
 
 ```text
 /etc/config/sanlink   ← 配置本体（UCI）。面板的 get_link / modify_link 读写的也是这里的
-                         sanlink.common.server_addr / server_port / display_name / protocol / tls_enable
+                         sanlink.common.server_addr / server_port / protocol / tls_enable
         │  /etc/init.d/sanlink 每次启动渲染
         ▼
 /var/etc/sanlink.toml ← 客户端实际加载的文件（-c 指向它）。手改无效，重启即被覆盖
@@ -128,7 +128,6 @@ SANLINK_ENROLL_CODE=a1b2c3d4e5f6 make package/sanlink-alpha/compile
 ```sh
 uci set sanlink.common.server_addr='sanlink.example.com'
 uci set sanlink.common.server_port='7000'
-uci set sanlink.common.display_name='客厅路由器'
 uci commit sanlink && /etc/init.d/sanlink restart
 ```
 
@@ -146,7 +145,7 @@ config sanlink 'common'
 其余全部不写，由客户端自己补齐：端口 `7000`、协议 `tcp`、TLS 关、`login_fail_exit=false`、
 日志 `console/info/3 天`、面板终端开启、`udpPacketSize=1500`、连接池 `1`、心跳与多路复用
 用 TCPMux 默认。要改哪项就加同名 option（名字即 init 里的 key）：`server_port` /
-`client_id` / `enroll_code` / `display_name` / `protocol` / `tls_enable` / `pool_count` /
+`client_id` / `enroll_code` / `protocol` / `tls_enable` / `pool_count` /
 `tcp_mux` / `heartbeat_interval` / `dial_server_timeout` / `proxy_url` / `dns_server` /
 `nat_hole_stun_server` / `udp_packet_size` / `terminal_enabled` / `log_to` / `log_level` /
 `log_max_days` / `store_path`。
@@ -156,6 +155,7 @@ config sanlink 'common'
 
 几个容易踩的点，已在包里处理：
 
+- **设备昵称不在设备配置里**：设备端已移除 `display_name` / `displayName` 字段，昵称由服务端设备记录维护、在面板上改；UCI 里残留的 `option display_name` 会被 init 忽略，不会渲染进 TOML。
 - **`server_addr` 留空不启动**：`login_fail_exit` 默认 false，客户端会一直重连；空地址只会
   变成一条永远失败的重试循环，所以 init 直接拒绝启动并在日志里说明原因。
 - **设备身份**：`client_id` 留空时由服务端首次登录分配，客户端自己 `uci set` 写回 UCI
