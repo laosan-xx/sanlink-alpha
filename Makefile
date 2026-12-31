@@ -9,49 +9,86 @@ PKG_NAME:=sanlink
 # 换码后必须整包重装，否则复用的还是上一次的 ipk：
 #   make package/sanlink-alpha/clean && make package/sanlink-alpha/compile
 
-# 兜底版本：仅当所有 API 都访问不到、且本地也没有缓存时启用，保证 PKG_VERSION 永不为空
-SANLINK_FALLBACK_VERSION:=26.11.19
+# 兜底版本：仅当所有在线源都取不到、且本地也没有缓存时启用，保证 PKG_VERSION 永不为空。
+# 解析阶段绝不能 $(error)（否则 defconfig 会静默跳过整个包），旧版本的问题在 Build/Prepare 里拦。
+SANLINK_FALLBACK_VERSION:=26.12.30
+
+# 只拿到过期缓存/兜底版本时，默认中止编译；确认要继续用旧版本才加 SANLINK_ALLOW_FALLBACK=1
+SANLINK_ALLOW_FALLBACK?=
 
 # 查询结果缓存到 $(TOPDIR)/tmp，1 小时内不再联网
 SANLINK_LATEST_CACHE:=$(TOPDIR)/tmp/.sanlink-latest-$(PKG_NAME)
 
-# 依次尝试的 API，取第一个可用的（GitHub 官方 + GH 镜像；CI 里官方 API 通常直连可用）
+# GitHub API 源（只是兜底用；匿名限额 60 次/小时，带 GITHUB_TOKEN 才升到 5000 次/小时）
 SANLINK_LATEST_APIS:= \
 	https://api.github.com/repos/laosan-xx/sanlink-alpha/releases/latest \
 	https://gh.2026178.xyz/api/repos/laosan-xx/sanlink-alpha/releases/latest \
-	https://ghfast.top/https://api.github.com/repos/laosan-xx/sanlink-alpha/releases/latest
+	https://gh-proxy.org/https://api.github.com/repos/laosan-xx/sanlink-alpha/releases/latest
 
-# 取版本号：有效缓存 -> 逐个 API -> 过期缓存 -> 兜底版本（任何情况下都保证有输出）
-# tag 形如 v26.11.19，去掉前导 v 就是 PKG_VERSION（与 hack/package.sh 的产物命名一致）
-SANLINK_LATEST=\
-  cached=$$(cat "$(SANLINK_LATEST_CACHE)" 2>/dev/null); \
-  if [ -s "$(SANLINK_LATEST_CACHE)" ]; then \
-    mtime=$$(stat -c %Y "$(SANLINK_LATEST_CACHE)" 2>/dev/null || echo 0); \
-    if [ $$(($$(date +%s) - mtime)) -lt 3600 ]; then echo "$$cached"; exit 0; fi; \
-  fi; \
-  for api in $(SANLINK_LATEST_APIS); do \
-    v=$$(curl -fsSL --compressed --connect-timeout 8 --max-time 20 \
-        -H "Accept: application/vnd.github+json" \
-        $${GITHUB_TOKEN:+-H "Authorization: Bearer $$GITHUB_TOKEN"} \
-        "$$api" 2>/dev/null \
-      | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"v\{0,1\}\([^"]*\)".*/\1/p' | head -n1); \
-    if [ -n "$$v" ]; then \
-      mkdir -p "$(TOPDIR)/tmp"; echo "$$v" > "$(SANLINK_LATEST_CACHE)"; echo "$$v"; exit 0; \
-    fi; \
-  done; \
-  if [ -n "$$cached" ]; then echo "$$cached"; exit 0; fi; \
-  echo "sanlink: 获取最新版本号失败，使用兜底版本 $(SANLINK_FALLBACK_VERSION)" >&2; \
-  echo "$(SANLINK_FALLBACK_VERSION)"
+# 取版本号，输出 "<版本> <来源>"，来源取值：
+#   cache / redirect / atom / git-tags / api / stale-cache / fallback
+# 非 API 源不占 GitHub API 限额，Actions runner 共享出口 IP 被 403 时也可靠：
+#   redirect  : releases/latest 的 302 Location（与 API /releases/latest 语义一致）
+#   atom      : releases.atom，第一条 entry 就是最新 release
+#   git-tags  : git ls-remote 按版本倒序取第一个 v* tag
+# 顺序：有效缓存 -> redirect -> atom -> git-tags -> API -> 过期缓存 -> 兜底
+define SANLINK_LATEST_SCRIPT
+set -f;
+version="";
+src="";
+valid() { echo "$$1" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$$'; };
+save() { mkdir -p "$$(dirname "$(SANLINK_LATEST_CACHE)")"; printf '%s\n' "$$1" > "$(SANLINK_LATEST_CACHE)"; };
+cached=$$(cat "$(SANLINK_LATEST_CACHE)" 2>/dev/null);
+if valid "$$cached"; then
+  mtime=$$(stat -c %Y "$(SANLINK_LATEST_CACHE)" 2>/dev/null || echo 0);
+  now=$$(date +%s);
+  if [ $$((now - mtime)) -lt 3600 ]; then echo "$$cached cache"; exit 0; fi;
+fi;
+for base in https://github.com/laosan-xx/sanlink-alpha https://ghfast.top/https://github.com/laosan-xx/sanlink-alpha; do
+  loc=$$(curl -fsSI --compressed --connect-timeout 8 --max-time 15 "$$base/releases/latest" 2>/dev/null | tr -d '\r' | sed -n 's|^[Ll]ocation:[[:space:]]*.*/tag/v\{0,1\}\([0-9][0-9.]*\).*|\1|p' | head -n1);
+  if valid "$$loc"; then version="$$loc"; src=redirect; break; fi;
+done;
+if [ -z "$$version" ]; then
+  for feed in https://github.com/laosan-xx/sanlink-alpha/releases.atom https://ghfast.top/https://github.com/laosan-xx/sanlink-alpha/releases.atom; do
+    v=$$(curl -fsSL --compressed --connect-timeout 8 --max-time 20 "$$feed" 2>/dev/null | sed -n 's|.*Repository/[0-9][0-9]*/v\{0,1\}\([0-9][0-9.]*\)</id>.*|\1|p' | head -n1);
+    if valid "$$v"; then version="$$v"; src=atom; break; fi;
+  done;
+fi;
+if [ -z "$$version" ] && command -v git >/dev/null 2>&1; then
+  for repo in https://github.com/laosan-xx/sanlink-alpha.git https://ghfast.top/https://github.com/laosan-xx/sanlink-alpha.git; do
+    v=$$(git -c http.lowSpeedLimit=1 -c http.lowSpeedTime=15 ls-remote --tags --refs --sort=-v:refname "$$repo" 'refs/tags/v*' 2>/dev/null | sed -n 's|.*refs/tags/v\{0,1\}\([0-9][0-9.]*\)$$|\1|p' | head -n1);
+    if valid "$$v"; then version="$$v"; src=git-tags; break; fi;
+  done;
+fi;
+if [ -z "$$version" ]; then
+  for api in $(SANLINK_LATEST_APIS); do
+    v=$$(curl -fsSL --compressed --connect-timeout 8 --max-time 20 -H "Accept: application/vnd.github+json" $${GITHUB_TOKEN:+-H "Authorization: Bearer $$GITHUB_TOKEN"} "$$api" 2>/dev/null | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"v\{0,1\}\([0-9][0-9.]*\)".*/\1/p' | head -n1);
+    if valid "$$v"; then version="$$v"; src=api; break; fi;
+  done;
+fi;
+if [ -n "$$version" ]; then save "$$version"; echo "$$version $$src"; exit 0; fi;
+if valid "$$cached"; then
+  echo "sanlink: 所有在线版本源均不可用，只能使用过期缓存版本 $$cached" >&2;
+  echo "$$cached stale-cache";
+  exit 0;
+fi;
+echo "sanlink: 获取最新版本号失败，只能使用兜底版本 $(SANLINK_FALLBACK_VERSION)" >&2;
+echo "$(SANLINK_FALLBACK_VERSION) fallback";
+endef
 
-PKG_VERSION:=$(strip $(shell $(SANLINK_LATEST)))
+SANLINK_LATEST_RESULT:=$(strip $(shell $(SANLINK_LATEST_SCRIPT)))
+PKG_VERSION:=$(word 1,$(SANLINK_LATEST_RESULT))
+SANLINK_VERSION_SOURCE:=$(word 2,$(SANLINK_LATEST_RESULT))
 PKG_RELEASE:=1
 
-# 取不到版本号就退回兜底版本，绝不用 $(error) 打断解析。
+# 取不到版本号时先退回兜底版本，绝不用 $(error) 打断解析。
 # 原因：defconfig 阶段 OpenWrt 会 dump 每个包的 Makefile，一旦这里解析失败，
 # 它只会打印一行 ERROR 然后跳过整个包（CI 不会失败），
 # 最终表现就是"编译成功但固件里没有 sanlink"。
+# 兜底/过期缓存是否允许用于真正编译，由 Build/Prepare 里的检查拦截。
 ifeq ($(PKG_VERSION),)
   PKG_VERSION:=$(SANLINK_FALLBACK_VERSION)
+  SANLINK_VERSION_SOURCE:=fallback
 endif
 
 # 预编译二进制来自公开产物仓库 laosan-xx/sanlink-alpha 的 release
@@ -118,8 +155,18 @@ include $(INCLUDE_DIR)/package.mk
 
 # 不编译，直接使用发布的二进制；解压后确认目录结构符合预期
 define Build/Prepare
+	@if [ "$(SANLINK_VERSION_SOURCE)" = "fallback" ] || [ "$(SANLINK_VERSION_SOURCE)" = "stale-cache" ]; then \
+		if [ "$(SANLINK_ALLOW_FALLBACK)" != "1" ]; then \
+			echo "ERROR: sanlink 版本号未取到最新值（来源=$(SANLINK_VERSION_SOURCE)，版本=$(PKG_VERSION)），已中止构建，避免把旧版本打进固件。" >&2; \
+			echo "       请检查构建机能否访问 GitHub 后重试；确需使用该版本请加 SANLINK_ALLOW_FALLBACK=1" >&2; \
+			exit 1; \
+		fi; \
+		echo "WARNING: sanlink 使用 $(SANLINK_VERSION_SOURCE) 版本 $(PKG_VERSION) 继续构建（SANLINK_ALLOW_FALLBACK=1）" >&2; \
+	else \
+		echo "sanlink: 版本来源=$(SANLINK_VERSION_SOURCE) 版本=$(PKG_VERSION)" >&2; \
+	fi
 	$(call Build/Prepare/Default)
-	echo "sanlink: ARCH=$(ARCH) SANLINK_ARCH=$(SANLINK_ARCH) VERSION=$(PKG_VERSION)"
+	echo "sanlink: ARCH=$(ARCH) SANLINK_ARCH=$(SANLINK_ARCH) VERSION=$(PKG_VERSION) SOURCE=$(SANLINK_VERSION_SOURCE)"
 	[ -x "$(PKG_BUILD_DIR)/sanlink" ] || { \
 		echo "ERROR: $(PKG_BUILD_DIR)/sanlink 不存在，release tarball 目录结构与预期不符"; \
 		exit 1; \

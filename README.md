@@ -49,15 +49,21 @@ make package/sanlink-alpha/compile V=s
   立刻能被 buildroot 扫到；不需要写 `feeds.conf.default`。
 - 环境变量与 make 变量同名就够了（GNU make 会把环境变量导入成 make 变量），CI 里不用给
   `make` 加参数。变量名必须和 Makefile 里读的 `SANLINK_ENROLL_CODE` 一字不差。
-- GitHub API 查询带了 `GITHUB_TOKEN`（workflow 的 `env` 里已有），限额从 60 次/小时升到
-  5000 次/小时——否则 Actions runner 的共享出口 IP 很容易被 403，版本号就退到兜底值。
+- 版本查询优先走**不占 GitHub API 限额**的源（`releases/latest` 重定向、`releases.atom`、
+  `git ls-remote` 标签），GitHub API（带 `GITHUB_TOKEN` 限额从 60 次/小时升到 5000 次/小时）
+  只作后备——Actions runner 的共享出口 IP 被 403 时也不会退到旧版本。
+  日常构建什么都不用配，默认就会自动跟随最新 release。
 
 编出来的 ipk 留在构建机的 `wrt/bin/packages/<架构>/packages/` 下，**不**塞进固件 release
 （固件 release 只放固件本身）。需要单独给已有设备升级时从那里取，纯静态二进制、只绑架构
 不绑内核，同架构可以直接 `opkg install`。
 
-`PKG_VERSION` **不用手改**：解析 Makefile 时会去 GitHub 取 `laosan-xx/sanlink-alpha` 的最新
-release tag（去掉前导 `v`），结果缓存 1 小时；取不到时依次回落镜像、过期缓存、最后兜底版本。
+`PKG_VERSION` **不用手改**：解析 Makefile 时会按
+`1 小时缓存 -> releases/latest 重定向 -> releases.atom -> git ls-remote 标签 -> GitHub API`
+的顺序取 `vYY.MM.DD` 并校验格式；全部在线源失败时才回落过期缓存、最后兜底版本。
+为避免再次把兜底老版本悄悄编进固件，来源是过期缓存或兜底版本时 `Build/Prepare` 会直接报错中止
+（如确需继续用该版本，加 `SANLINK_ALLOW_FALLBACK=1`；解析阶段仍绝不 `$(error)`，不会让
+defconfig 跳过整个包）。
 `PKG_HASH` 显式写成 `skip`——release 每次重发都会换产物，写死哈希必然对不上（留空不行，
 download.pl 会把缺省值 `x` 当成哈希去校验然后直接报错）。
 
